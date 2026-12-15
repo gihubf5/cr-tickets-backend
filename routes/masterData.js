@@ -15,14 +15,21 @@ router.get('/', auth, async (req, res) => {
       userTypesRes,
       developersRes,
       ticketTypesRes,
+      releasesRes,
+      supportStaffRes,
     ] = await Promise.all([
       db.query("SELECT name FROM clients WHERE is_active = true ORDER BY name"),
       db.query("SELECT name FROM statuses WHERE is_active = true ORDER BY sort_order, name"),
       db.query("SELECT name FROM cr_types WHERE is_active = true ORDER BY name"),
-      db.query("SELECT name FROM version_releases WHERE is_active = true ORDER BY name"),
+      db.query("SELECT name FROM releases ORDER BY name"),
       db.query("SELECT name FROM user_types WHERE is_active = true ORDER BY name"),
       db.query("SELECT username FROM users WHERE user_type = 'Developer' ORDER BY username"),
       db.query("SELECT code, name FROM ticket_types WHERE is_active = true ORDER BY name"),
+      db.query(`SELECT id, name, status, planned_dev_start_date, planned_dev_freeze_date,
+                       planned_merge_review_start_date, planned_test_release_date, planned_final_release_date,
+                       actual_test_release_date, actual_release_date
+                FROM releases ORDER BY planned_final_release_date NULLS LAST, name`),
+      db.query("SELECT username FROM users WHERE user_type = 'Support Staff' ORDER BY username"),
     ]);
 
     const flatten = (rows) => rows.map(row => Object.values(row)[0]);
@@ -35,6 +42,19 @@ router.get('/', auth, async (req, res) => {
       userTypes: flatten(userTypesRes.rows),
       developers: flatten(developersRes.rows),
       ticketTypes: ticketTypesRes.rows.map(r => ({ code: r.code, name: r.name })),
+      releases: releasesRes.rows.map(r => ({
+        id: r.id,
+        name: r.name,
+        status: r.status,
+        plannedDevStartDate: r.planned_dev_start_date,
+        plannedDevFreezeDate: r.planned_dev_freeze_date,
+        plannedMergeReviewStartDate: r.planned_merge_review_start_date,
+        plannedTestReleaseDate: r.planned_test_release_date,
+        plannedFinalReleaseDate: r.planned_final_release_date,
+        actualTestReleaseDate: r.actual_test_release_date,
+        actualReleaseDate: r.actual_release_date,
+      })),
+      supportStaff: flatten(supportStaffRes.rows),
     };
 
     res.json({ success: true, data: masterData });

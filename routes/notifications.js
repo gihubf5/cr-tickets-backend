@@ -75,6 +75,15 @@ router.post('/email', auth, async (req, res) => {
         break;
       }
 
+      case 'ticketSentBack': {
+        subject = `[CR Ticket] Sent back for changes: ${data.ticketNo}`;
+        html = `<p>Ticket <b>${data.ticketNo}</b> failed testing and was sent back to you for changes.</p>
+                <p>${data.testingNotes || ''}</p>`;
+        const devRes = await db.query(`SELECT email FROM users WHERE username = $1 AND email IS NOT NULL`, [data.developer]);
+        to = devRes.rows.map(r => r.email);
+        break;
+      }
+
       case 'leaveStatusChange': {
         const statusRange = data.leaveEndDate && data.leaveEndDate !== data.leaveDate ? `${data.leaveDate} to ${data.leaveEndDate}` : data.leaveDate;
         subject = `[CR Ticket] Leave ${data.newStatus}: ${data.developer}`;

@@ -64,6 +64,14 @@ router.put('/schedule/:id', auth, async (req, res) => {
   const { id } = req.params;
   const { startDate, endDate, estimatedHours, notes, status } = req.body;
   try {
+    if (['Approved', 'Rejected'].includes(status)) {
+      const existing = await db.query('SELECT is_leave FROM developer_logs WHERE id = $1', [id]);
+      const isLeaveApproval = existing.rows.length > 0 && existing.rows[0].is_leave;
+      if (isLeaveApproval && !['Admin', 'Team Lead'].includes(req.user.userType)) {
+        return res.status(403).json({ success: false, error: 'Only Admin or Team Lead can approve or reject leave.' });
+      }
+    }
+
     const { rows } = await db.query(
       `UPDATE developer_logs SET
          scheduled_start_date = COALESCE($1, scheduled_start_date),

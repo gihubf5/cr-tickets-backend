@@ -9,7 +9,6 @@ const TABLES = {
   clients: 'clients',
   statuses: 'statuses',
   'cr-types': 'cr_types',
-  versions: 'version_releases',
   'ticket-types': 'ticket_types',
 };
 

@@ -32,5 +32,27 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
+/**
+ * Admin or Delivery Manager guard. Must run after `auth`.
+ */
+const requireAdminOrDeliveryManager = (req, res, next) => {
+  if (!['Admin', 'Delivery Manager'].includes(req.user?.userType)) {
+    return res.status(403).json({ success: false, error: 'Access denied.' });
+  }
+  next();
+};
+
+/**
+ * Admin or Team Lead guard. Must run after `auth`.
+ */
+const requireAdminOrTeamLead = (req, res, next) => {
+  if (!['Admin', 'Team Lead'].includes(req.user?.userType)) {
+    return res.status(403).json({ success: false, error: 'Access denied.' });
+  }
+  next();
+};
+
 module.exports = auth;
 module.exports.requireAdmin = requireAdmin;
+module.exports.requireAdminOrDeliveryManager = requireAdminOrDeliveryManager;
+module.exports.requireAdminOrTeamLead = requireAdminOrTeamLead;
