@@ -1,10 +1,9 @@
 const router = require('express').Router();
 const db = require('../db');
 const auth = require('../middleware/auth');
-const { requireAdminOrDeliveryManager } = auth;
+const { requireAdminOrDeliveryManager, requireAdminOrTeamLead } = auth;
 
 // GET /api/tickets
-// This route is now protected
 router.get('/', auth, async (req, res) => {
   const { user, developer, status, tester } = req.query;
 
@@ -16,8 +15,11 @@ router.get('/', auth, async (req, res) => {
         t.client AS "Client", t.description AS "Description", t.status AS "Status",
         t.cr_type AS "CRType", t.ticket_type AS "TicketType", t.radar_task_id AS "RadarTaskId",
         r.name AS "VersionReleaseNo", t.release_id AS "ReleaseId", r.status AS "ReleaseStatus",
+        r.release_type AS "ReleaseType", r.planned_dev_freeze_date AS "ReleaseFreezeDate",
         developer.username AS "Developer", t.estimated_hours AS "EstimatedHours",
-        tester.username AS "Tester", t.testing_status AS "TestingStatus", t.testing_notes AS "TestingNotes",
+        tester.username AS "Tester", t.testing_notes AS "TestingNotes",
+        t.overall_test_result AS "OverallTestResult", t.testing_round AS "TestingRound",
+        t.hold_note AS "HoldNote", t.declined_reason AS "DeclinedReason",
         t.remarks AS "Remarks", t.pay_type AS "PayType", t.department AS "Department"
       FROM tickets t
       LEFT JOIN users creator ON t.user_id = creator.id
@@ -62,7 +64,6 @@ router.get('/', auth, async (req, res) => {
 });
 
 // GET /api/tickets/:id
-// Get a single ticket by its database ID
 router.get('/:id', auth, async (req, res) => {
   try {
     const { rows } = await db.query('SELECT * FROM tickets WHERE id = $1', [req.params.id]);
@@ -73,6 +74,46 @@ router.get('/:id', auth, async (req, res) => {
   } catch (error) {
     console.error(`Get ticket ${req.params.id} error:`, error);
     res.status(500).json({ success: false, error: 'Failed to load ticket' });
+  }
+});
+
+// GET /api/tickets/:ticketNo/test-cases
+router.get('/:ticketNo/test-cases', auth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT tc.id, tc.round AS "Round", tc.description AS "Description", tc.result AS "Result",
+              tc.created_at AS "CreatedAt", u.username AS "CreatedBy"
+       FROM ticket_test_cases tc
+       JOIN tickets t ON tc.ticket_id = t.id
+       LEFT JOIN users u ON tc.created_by = u.id
+       WHERE t.ticket_no = $1
+       ORDER BY tc.round, tc.id`,
+      [req.params.ticketNo]
+    );
+    res.json({ success: true, testCases: rows });
+  } catch (error) {
+    console.error(`Get test cases ${req.params.ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to load test cases' });
+  }
+});
+
+// GET /api/tickets/:ticketNo/activity
+router.get('/:ticketNo/activity', auth, async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT al.from_status AS "FromStatus", al.to_status AS "ToStatus", al.note AS "Note",
+              al.actor_role AS "ActorRole", al.created_at AS "CreatedAt", u.username AS "Actor"
+       FROM ticket_activity_log al
+       JOIN tickets t ON al.ticket_id = t.id
+       LEFT JOIN users u ON al.actor_id = u.id
+       WHERE t.ticket_no = $1
+       ORDER BY al.id`,
+      [req.params.ticketNo]
+    );
+    res.json({ success: true, activity: rows });
+  } catch (error) {
+    console.error(`Get activity ${req.params.ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to load activity log' });
   }
 });
 
@@ -87,11 +128,27 @@ async function generateTicketNo(code) {
   return `${code}-${String(maxNum + 1).padStart(4, '0')}`;
 }
 
+// Writes one row to the ticket activity log. Fire-and-forget from the caller's
+// perspective, but awaited so a failure surfaces instead of silently vanishing.
+async function logActivity(ticketId, fromStatus, toStatus, note, req) {
+  await db.query(
+    `INSERT INTO ticket_activity_log (ticket_id, from_status, to_status, note, actor_id, actor_role)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [ticketId, fromStatus, toStatus, note || null, req.user.id, req.user.userType]
+  );
+}
+
+async function loadTicketByNo(ticketNo) {
+  const { rows } = await db.query('SELECT * FROM tickets WHERE ticket_no = $1', [ticketNo]);
+  return rows[0] || null;
+}
+
 // POST /api/tickets
 // Create a new ticket. The reference number (ticket_no) is always generated
-// server-side from the selected ticket type's code - it is never supplied by the client.
+// server-side from the selected ticket type's code. Status always starts
+// 'Unassigned' - it is never accepted from the client.
 router.post('/', auth, async (req, res) => {
-  const { client, description, remarks, payType, department, status, ticketType, radarTaskId, createdForUser } = req.body;
+  const { client, description, remarks, payType, department, ticketType, radarTaskId, createdForUser } = req.body;
 
   if (req.user.userType === 'Support Staff') {
     const settingResult = await db.query("SELECT value FROM app_settings WHERE key = 'allow_support_create_ticket'");
@@ -129,10 +186,11 @@ router.post('/', auth, async (req, res) => {
       try {
         const { rows } = await db.query(
           `INSERT INTO tickets (ticket_no, user_id, client, description, status, cr_type, ticket_type, radar_task_id, remarks, pay_type, department, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+           VALUES ($1, $2, $3, $4, 'Unassigned', $5, $6, $7, $8, $9, $10, NOW())
            RETURNING *`,
-          [ticketNo, userId, client, description, status || 'New Request', crType, code, radarTaskId || null, remarks, payType, department]
+          [ticketNo, userId, client, description, crType, code, radarTaskId || null, remarks, payType, department]
         );
+        await logActivity(rows[0].id, null, 'Unassigned', 'Ticket created', req);
         return res.status(201).json({ success: true, ticket: rows[0] });
       } catch (error) {
         if (error.code === '23505' && attempt < 5) continue; // ticket_no collision, retry with next number
@@ -147,85 +205,22 @@ router.post('/', auth, async (req, res) => {
 });
 
 // PUT /api/tickets/:ticketNo
-// Update a ticket by its Ticket Number
+// Narrow update for fields that are never a stage transition.
 router.put('/:ticketNo', auth, async (req, res) => {
   const { ticketNo } = req.params;
-  const { status, developer, remarks, payType, department, estHours } = req.body;
-  const releaseId = req.body.releaseId;
-  const tester = req.body.tester;
-
+  const { remarks, payType, department, radarTaskId } = req.body;
   try {
-    const ticketResult = await db.query('SELECT * FROM tickets WHERE ticket_no = $1', [ticketNo]);
-    if (ticketResult.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
-    const ticket = ticketResult.rows[0];
-
-    // Find developer id from username
-    let developerId = null;
-    if (developer) {
-      const devResult = await db.query('SELECT id FROM users WHERE username = $1', [developer]);
-      if (devResult.rows.length > 0) {
-        developerId = devResult.rows[0].id;
-      }
-    }
-
-    // R1 - a ticket's release can only be set/changed while that release is open for scope.
-    let finalReleaseId = ticket.release_id;
-    if (releaseId !== undefined && Number(releaseId) !== ticket.release_id) {
-      if (!['Admin', 'Team Lead'].includes(req.user.userType)) {
-        return res.status(403).json({ success: false, error: 'Only Admin or Team Lead can tag a ticket to a release.' });
-      }
-      if (releaseId === null || releaseId === '') {
-        finalReleaseId = null;
-      } else {
-        const releaseResult = await db.query('SELECT status FROM releases WHERE id = $1', [releaseId]);
-        if (releaseResult.rows.length === 0) {
-          return res.status(400).json({ success: false, error: 'Release not found.' });
-        }
-        if (!['Planning', 'Active'].includes(releaseResult.rows[0].status)) {
-          return res.status(400).json({ success: false, error: 'This release is not open for ticket assignment.' });
-        }
-        finalReleaseId = releaseId;
-      }
-    }
-
-    // R2 - a tester can only be assigned once the ticket has a release that's Active or in Test Release.
-    let testerId = ticket.tester_id;
-    if (tester !== undefined) {
-      if (!['Admin', 'Delivery Manager'].includes(req.user.userType)) {
-        return res.status(403).json({ success: false, error: 'Only Admin or Delivery Manager can assign a tester.' });
-      }
-      if (tester === null || tester === '') {
-        testerId = null;
-      } else {
-        if (!finalReleaseId) {
-          return res.status(400).json({ success: false, error: 'Assign this ticket to a release before assigning a tester.' });
-        }
-        const releaseResult = await db.query('SELECT status FROM releases WHERE id = $1', [finalReleaseId]);
-        if (!['Active', 'Test Release'].includes(releaseResult.rows[0]?.status)) {
-          return res.status(400).json({ success: false, error: 'Testers can only be assigned while the release is Active or in Test Release.' });
-        }
-        const testerResult = await db.query('SELECT id FROM users WHERE username = $1', [tester]);
-        if (testerResult.rows.length === 0) {
-          return res.status(400).json({ success: false, error: 'Tester not found.' });
-        }
-        testerId = testerResult.rows[0].id;
-      }
-    }
-
     const { rows } = await db.query(
       `UPDATE tickets SET
-         status = COALESCE($1, status),
-         release_id = $2,
-         developer_id = COALESCE($3, developer_id),
-         tester_id = $4,
-         remarks = COALESCE($5, remarks),
-         pay_type = COALESCE($6, pay_type),
-         department = COALESCE($7, department),
-         estimated_hours = COALESCE($8, estimated_hours),
+         remarks = COALESCE($1, remarks),
+         pay_type = COALESCE($2, pay_type),
+         department = COALESCE($3, department),
+         radar_task_id = COALESCE($4, radar_task_id),
          updated_at = NOW()
-       WHERE ticket_no = $9 RETURNING *`,
-      [status, finalReleaseId, developerId, testerId, remarks, payType, department, estHours, ticketNo]
+       WHERE ticket_no = $5 RETURNING *`,
+      [remarks, payType, department, radarTaskId, ticketNo]
     );
+    if (rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
     res.json({ success: true, ticket: rows[0] });
   } catch (error) {
     console.error(`Update ticket ${ticketNo} error:`, error);
@@ -233,87 +228,340 @@ router.put('/:ticketNo', auth, async (req, res) => {
   }
 });
 
-// PUT /api/tickets/:ticketNo/testing
-// The assigned tester (or Admin) records a QA result.
-router.put('/:ticketNo/testing', auth, async (req, res) => {
+// PUT /api/tickets/:ticketNo/release
+// Team Lead/Admin tags an unreleased ticket to a release. Allowed whenever the
+// ticket currently has no release (first tag from Unassigned, or retagging a
+// ticket force-excluded from a previous release).
+router.put('/:ticketNo/release', auth, requireAdminOrTeamLead, async (req, res) => {
   const { ticketNo } = req.params;
-  const { testingStatus, testingNotes } = req.body;
+  const { releaseId } = req.body;
+  if (!releaseId) return res.status(400).json({ success: false, error: 'releaseId is required.' });
 
-  if (!['Passed', 'Failed'].includes(testingStatus)) {
-    return res.status(400).json({ success: false, error: 'Testing status must be Passed or Failed.' });
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.release_id) {
+      return res.status(400).json({ success: false, error: 'This ticket is already tagged to a release.' });
+    }
+
+    const releaseResult = await db.query('SELECT * FROM releases WHERE id = $1', [releaseId]);
+    if (releaseResult.rows.length === 0) return res.status(400).json({ success: false, error: 'Release not found.' });
+    const release = releaseResult.rows[0];
+    if (!['Planning', 'Active'].includes(release.status)) {
+      return res.status(400).json({ success: false, error: 'This release is not open for ticket assignment.' });
+    }
+    if (release.planned_dev_freeze_date && new Date() > new Date(release.planned_dev_freeze_date)) {
+      return res.status(400).json({ success: false, error: `This release's development freeze date (${String(release.planned_dev_freeze_date).split('T')[0]}) has passed.` });
+    }
+
+    const newStatus = ticket.status === 'Unassigned' ? 'Version Tagged' : ticket.status;
+    const { rows } = await db.query(
+      `UPDATE tickets SET release_id = $1, status = $2, updated_at = NOW() WHERE id = $3 RETURNING *`,
+      [releaseId, newStatus, ticket.id]
+    );
+    await logActivity(ticket.id, ticket.status, newStatus, `Tagged to release ${release.name}`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Tag release ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to tag ticket to a release' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/decline
+// Team Lead/Admin declines a ticket before it's tagged to any release.
+router.post('/:ticketNo/decline', auth, requireAdminOrTeamLead, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { reason } = req.body;
+  if (!reason || !String(reason).trim()) {
+    return res.status(400).json({ success: false, error: 'A reason is required to decline a ticket.' });
   }
 
   try {
-    const ticketResult = await db.query('SELECT tester_id FROM tickets WHERE ticket_no = $1', [ticketNo]);
-    if (ticketResult.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.status !== 'Unassigned') {
+      return res.status(400).json({ success: false, error: 'Only an Unassigned ticket can be declined.' });
+    }
 
-    const isAssignedTester = ticketResult.rows[0].tester_id === req.user.id;
+    const { rows } = await db.query(
+      `UPDATE tickets SET status = 'Declined', declined_reason = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [reason, ticket.id]
+    );
+    await logActivity(ticket.id, 'Unassigned', 'Declined', reason, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Decline ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to decline ticket' });
+  }
+});
+
+// PUT /api/tickets/:ticketNo/developer
+// Team Lead/Admin assigns a developer to a Version Tagged ticket.
+router.put('/:ticketNo/developer', auth, requireAdminOrTeamLead, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { developer } = req.body;
+  if (!developer) return res.status(400).json({ success: false, error: 'developer is required.' });
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.status !== 'Version Tagged') {
+      return res.status(400).json({ success: false, error: 'Only a Version Tagged ticket can be assigned a developer.' });
+    }
+
+    const devResult = await db.query('SELECT id FROM users WHERE username = $1', [developer]);
+    if (devResult.rows.length === 0) return res.status(400).json({ success: false, error: 'Developer not found.' });
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET developer_id = $1, status = 'Not Estimated', updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [devResult.rows[0].id, ticket.id]
+    );
+    await logActivity(ticket.id, 'Version Tagged', 'Not Estimated', `Assigned to ${developer}`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Assign developer ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to assign developer' });
+  }
+});
+
+function isOwnTicketOrAdmin(req, ticket, developerUsername) {
+  return req.user.userType === 'Admin' || (req.user.userType === 'Developer' && req.user.username === developerUsername);
+}
+
+// PUT /api/tickets/:ticketNo/estimate
+// The ticket's own Developer (or Admin) sets the estimate.
+router.put('/:ticketNo/estimate', auth, async (req, res) => {
+  const { ticketNo } = req.params;
+  const estimatedHours = Number(req.body.estimatedHours);
+  if (!estimatedHours || estimatedHours <= 0) {
+    return res.status(400).json({ success: false, error: 'A valid number of estimated hours is required.' });
+  }
+
+  try {
+    const result = await db.query(
+      `SELECT t.*, dev.username AS developer_username FROM tickets t
+       LEFT JOIN users dev ON t.developer_id = dev.id WHERE t.ticket_no = $1`,
+      [ticketNo]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    const ticket = result.rows[0];
+
+    if (!isOwnTicketOrAdmin(req, ticket, ticket.developer_username)) {
+      return res.status(403).json({ success: false, error: 'Only the assigned developer can set the estimate.' });
+    }
+    if (ticket.status !== 'Not Estimated') {
+      return res.status(400).json({ success: false, error: 'This ticket is not awaiting an estimate.' });
+    }
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET estimated_hours = $1, status = 'Estimated', updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [estimatedHours, ticket.id]
+    );
+    await logActivity(ticket.id, 'Not Estimated', 'Estimated', `Estimated at ${estimatedHours}h`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Set estimate ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to set estimate' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/hold
+router.post('/:ticketNo/hold', auth, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { note } = req.body;
+  if (!note || !String(note).trim()) {
+    return res.status(400).json({ success: false, error: 'A note is required to put a ticket on hold.' });
+  }
+
+  try {
+    const result = await db.query(
+      `SELECT t.*, dev.username AS developer_username FROM tickets t
+       LEFT JOIN users dev ON t.developer_id = dev.id WHERE t.ticket_no = $1`,
+      [ticketNo]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    const ticket = result.rows[0];
+
+    if (!isOwnTicketOrAdmin(req, ticket, ticket.developer_username)) {
+      return res.status(403).json({ success: false, error: 'Only the assigned developer can hold this ticket.' });
+    }
+    if (ticket.status !== 'Under Development') {
+      return res.status(400).json({ success: false, error: 'Only a ticket Under Development can be put on hold.' });
+    }
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET status = 'Hold', hold_note = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [note, ticket.id]
+    );
+    await logActivity(ticket.id, 'Under Development', 'Hold', note, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Hold ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to hold ticket' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/resume
+router.post('/:ticketNo/resume', auth, async (req, res) => {
+  const { ticketNo } = req.params;
+  try {
+    const result = await db.query(
+      `SELECT t.*, dev.username AS developer_username FROM tickets t
+       LEFT JOIN users dev ON t.developer_id = dev.id WHERE t.ticket_no = $1`,
+      [ticketNo]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    const ticket = result.rows[0];
+
+    if (!isOwnTicketOrAdmin(req, ticket, ticket.developer_username)) {
+      return res.status(403).json({ success: false, error: 'Only the assigned developer can resume this ticket.' });
+    }
+    if (ticket.status !== 'Hold') {
+      return res.status(400).json({ success: false, error: 'Only a ticket on Hold can be resumed.' });
+    }
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET status = 'Under Development', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [ticket.id]
+    );
+    await logActivity(ticket.id, 'Hold', 'Under Development', 'Resumed', req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Resume ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to resume ticket' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/dev-complete
+router.post('/:ticketNo/dev-complete', auth, async (req, res) => {
+  const { ticketNo } = req.params;
+  try {
+    const result = await db.query(
+      `SELECT t.*, dev.username AS developer_username FROM tickets t
+       LEFT JOIN users dev ON t.developer_id = dev.id WHERE t.ticket_no = $1`,
+      [ticketNo]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    const ticket = result.rows[0];
+
+    if (!isOwnTicketOrAdmin(req, ticket, ticket.developer_username)) {
+      return res.status(403).json({ success: false, error: 'Only the assigned developer can mark this ticket complete.' });
+    }
+    if (!['Under Development', 'Development Testing In Progress'].includes(ticket.status)) {
+      return res.status(400).json({ success: false, error: 'This ticket is not ready to move to Code Review & Merge.' });
+    }
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET status = 'Code Review & Merge', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [ticket.id]
+    );
+    await logActivity(ticket.id, ticket.status, 'Code Review & Merge', 'Development marked complete', req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Dev complete ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to mark development complete' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/code-merged
+router.post('/:ticketNo/code-merged', auth, requireAdminOrDeliveryManager, async (req, res) => {
+  const { ticketNo } = req.params;
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.status !== 'Code Review & Merge') {
+      return res.status(400).json({ success: false, error: 'Only a ticket in Code Review & Merge can be marked merged.' });
+    }
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET status = 'Development Completed', updated_at = NOW() WHERE id = $1 RETURNING *`,
+      [ticket.id]
+    );
+    await logActivity(ticket.id, 'Code Review & Merge', 'Development Completed', 'Code merged', req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Code merged ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to mark code merged' });
+  }
+});
+
+// PUT /api/tickets/:ticketNo/tester
+router.put('/:ticketNo/tester', auth, requireAdminOrDeliveryManager, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { tester } = req.body;
+  if (!tester) return res.status(400).json({ success: false, error: 'tester is required.' });
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.status !== 'Development Completed') {
+      return res.status(400).json({ success: false, error: 'Only a Development Completed ticket can be sent for testing.' });
+    }
+
+    const testerResult = await db.query('SELECT id FROM users WHERE username = $1', [tester]);
+    if (testerResult.rows.length === 0) return res.status(400).json({ success: false, error: 'Tester not found.' });
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET tester_id = $1, status = 'Under Testing', testing_round = testing_round + 1, updated_at = NOW()
+       WHERE id = $2 RETURNING *`,
+      [testerResult.rows[0].id, ticket.id]
+    );
+    await logActivity(ticket.id, 'Development Completed', 'Under Testing', `Assigned to ${tester}`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Assign tester ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to assign tester' });
+  }
+});
+
+// POST /api/tickets/:ticketNo/test-result
+router.post('/:ticketNo/test-result', auth, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { testCases, overallResult, remarks } = req.body;
+
+  if (!['Success', 'Need Improvement', 'Failed'].includes(overallResult)) {
+    return res.status(400).json({ success: false, error: 'overallResult must be Success, Need Improvement, or Failed.' });
+  }
+  if (!Array.isArray(testCases) || testCases.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one test case is required.' });
+  }
+  for (const tc of testCases) {
+    if (!tc.description || !['Pass', 'Fail'].includes(tc.result)) {
+      return res.status(400).json({ success: false, error: 'Each test case needs a description and a Pass/Fail result.' });
+    }
+  }
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+
+    const isAssignedTester = ticket.tester_id === req.user.id;
     if (!isAssignedTester && req.user.userType !== 'Admin') {
       return res.status(403).json({ success: false, error: 'Only the assigned tester can record a testing result.' });
     }
-
-    const { rows } = await db.query(
-      `UPDATE tickets SET testing_status = $1, testing_notes = COALESCE($2, testing_notes), updated_at = NOW()
-       WHERE ticket_no = $3 RETURNING *`,
-      [testingStatus, testingNotes, ticketNo]
-    );
-    res.json({ success: true, ticket: rows[0] });
-  } catch (error) {
-    console.error(`Update testing result ${ticketNo} error:`, error);
-    res.status(500).json({ success: false, error: 'Failed to update testing result' });
-  }
-});
-
-// POST /api/tickets/:ticketNo/approve-release
-// Delivery Manager ships this ticket individually once its test has passed.
-router.post('/:ticketNo/approve-release', auth, requireAdminOrDeliveryManager, async (req, res) => {
-  const { ticketNo } = req.params;
-  try {
-    const ticketResult = await db.query(
-      `SELECT t.release_id, r.status AS release_status FROM tickets t
-       LEFT JOIN releases r ON t.release_id = r.id WHERE t.ticket_no = $1`,
-      [ticketNo]
-    );
-    if (ticketResult.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
-    if (ticketResult.rows[0].release_status !== 'Test Release') {
-      return res.status(400).json({ success: false, error: 'This ticket\'s release is not currently in Test Release.' });
+    if (ticket.status !== 'Under Testing') {
+      return res.status(400).json({ success: false, error: 'This ticket is not currently Under Testing.' });
     }
 
-    const { rows } = await db.query(
-      `UPDATE tickets SET status = 'Released', updated_at = NOW() WHERE ticket_no = $1 RETURNING *`,
-      [ticketNo]
-    );
-    res.json({ success: true, ticket: rows[0] });
-  } catch (error) {
-    console.error(`Approve release for ${ticketNo} error:`, error);
-    res.status(500).json({ success: false, error: 'Failed to approve ticket for release' });
-  }
-});
-
-// POST /api/tickets/:ticketNo/send-back
-// Delivery Manager sends a failed ticket back to the developer for changes.
-router.post('/:ticketNo/send-back', auth, requireAdminOrDeliveryManager, async (req, res) => {
-  const { ticketNo } = req.params;
-  try {
-    const ticketResult = await db.query(
-      `SELECT t.release_id, r.status AS release_status FROM tickets t
-       LEFT JOIN releases r ON t.release_id = r.id WHERE t.ticket_no = $1`,
-      [ticketNo]
-    );
-    if (ticketResult.rows.length === 0) return res.status(404).json({ success: false, error: 'Ticket not found' });
-    if (ticketResult.rows[0].release_status !== 'Test Release') {
-      return res.status(400).json({ success: false, error: 'This ticket\'s release is not currently in Test Release.' });
+    for (const tc of testCases) {
+      await db.query(
+        `INSERT INTO ticket_test_cases (ticket_id, round, description, result, created_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [ticket.id, ticket.testing_round, tc.description, tc.result, req.user.id]
+      );
     }
 
+    const newStatus = overallResult === 'Success' ? 'Testing Completed' : 'Development Testing In Progress';
     const { rows } = await db.query(
-      `UPDATE tickets SET status = 'Under Development', testing_status = 'Not Started', updated_at = NOW()
-       WHERE ticket_no = $1 RETURNING *`,
-      [ticketNo]
+      `UPDATE tickets SET status = $1, overall_test_result = $2, testing_notes = $3, updated_at = NOW()
+       WHERE id = $4 RETURNING *`,
+      [newStatus, overallResult, remarks || null, ticket.id]
     );
+    await logActivity(ticket.id, 'Under Testing', newStatus, `Overall result: ${overallResult}${remarks ? ` - ${remarks}` : ''}`, req);
     res.json({ success: true, ticket: rows[0] });
   } catch (error) {
-    console.error(`Send back ${ticketNo} error:`, error);
-    res.status(500).json({ success: false, error: 'Failed to send ticket back to the developer' });
+    console.error(`Test result ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to record testing result' });
   }
 });
 

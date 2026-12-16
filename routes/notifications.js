@@ -75,12 +75,15 @@ router.post('/email', auth, async (req, res) => {
         break;
       }
 
-      case 'ticketSentBack': {
-        subject = `[CR Ticket] Sent back for changes: ${data.ticketNo}`;
-        html = `<p>Ticket <b>${data.ticketNo}</b> failed testing and was sent back to you for changes.</p>
-                <p>${data.testingNotes || ''}</p>`;
+      case 'testingLoopNotice': {
+        subject = `[CR Ticket] Needs rework: ${data.ticketNo}`;
+        html = `<p>Ticket <b>${data.ticketNo}</b> came back from testing with overall result <b>${data.overallResult}</b> and needs rework.</p>
+                <p>${data.remarks || ''}</p>`;
         const devRes = await db.query(`SELECT email FROM users WHERE username = $1 AND email IS NOT NULL`, [data.developer]);
-        to = devRes.rows.map(r => r.email);
+        const broadcastRes = await db.query(
+          `SELECT email FROM users WHERE user_type IN ('Team Lead', 'Manager', 'Delivery Manager') AND email IS NOT NULL`
+        );
+        to = [...devRes.rows.map(r => r.email), ...broadcastRes.rows.map(r => r.email)];
         break;
       }
 

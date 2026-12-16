@@ -7,7 +7,6 @@ const { requireAdmin } = auth;
 const TABLES = {
   'user-types': 'user_types',
   clients: 'clients',
-  statuses: 'statuses',
   'cr-types': 'cr_types',
   'ticket-types': 'ticket_types',
 };
@@ -30,8 +29,7 @@ router.get('/:type', auth, async (req, res) => {
   if (!table) return;
 
   try {
-    const orderBy = table === 'statuses' ? 'sort_order, name' : 'name';
-    const { rows } = await db.query(`SELECT * FROM ${table} ORDER BY ${orderBy}`);
+    const { rows } = await db.query(`SELECT * FROM ${table} ORDER BY name`);
     res.json({ success: true, entries: rows });
   } catch (error) {
     console.error(`Get ${table} error:`, error);

@@ -9,7 +9,6 @@ router.get('/', auth, async (req, res) => {
   try {
     const [
       clientsRes,
-      statusesRes,
       crTypesRes,
       versionsRes,
       userTypesRes,
@@ -19,13 +18,12 @@ router.get('/', auth, async (req, res) => {
       supportStaffRes,
     ] = await Promise.all([
       db.query("SELECT name FROM clients WHERE is_active = true ORDER BY name"),
-      db.query("SELECT name FROM statuses WHERE is_active = true ORDER BY sort_order, name"),
       db.query("SELECT name FROM cr_types WHERE is_active = true ORDER BY name"),
       db.query("SELECT name FROM releases ORDER BY name"),
       db.query("SELECT name FROM user_types WHERE is_active = true ORDER BY name"),
       db.query("SELECT username FROM users WHERE user_type = 'Developer' ORDER BY username"),
       db.query("SELECT code, name FROM ticket_types WHERE is_active = true ORDER BY name"),
-      db.query(`SELECT id, name, status, planned_dev_start_date, planned_dev_freeze_date,
+      db.query(`SELECT id, name, status, release_type, planned_dev_freeze_date,
                        planned_merge_review_start_date, planned_test_release_date, planned_final_release_date,
                        actual_test_release_date, actual_release_date
                 FROM releases ORDER BY planned_final_release_date NULLS LAST, name`),
@@ -36,7 +34,6 @@ router.get('/', auth, async (req, res) => {
 
     const masterData = {
       clients: flatten(clientsRes.rows),
-      statuses: flatten(statusesRes.rows),
       crTypes: flatten(crTypesRes.rows),
       versions: flatten(versionsRes.rows),
       userTypes: flatten(userTypesRes.rows),
@@ -46,7 +43,7 @@ router.get('/', auth, async (req, res) => {
         id: r.id,
         name: r.name,
         status: r.status,
-        plannedDevStartDate: r.planned_dev_start_date,
+        releaseType: r.release_type,
         plannedDevFreezeDate: r.planned_dev_freeze_date,
         plannedMergeReviewStartDate: r.planned_merge_review_start_date,
         plannedTestReleaseDate: r.planned_test_release_date,
