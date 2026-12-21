@@ -52,7 +52,19 @@ const requireAdminOrTeamLead = (req, res, next) => {
   next();
 };
 
+/**
+ * Admin, Team Lead or Delivery Manager guard. Must run after `auth`.
+ * Both roles can triage tickets (tag to a release, decline, assign a developer).
+ */
+const requireAdminOrTriage = (req, res, next) => {
+  if (!['Admin', 'Team Lead', 'Delivery Manager'].includes(req.user?.userType)) {
+    return res.status(403).json({ success: false, error: 'Access denied.' });
+  }
+  next();
+};
+
 module.exports = auth;
 module.exports.requireAdmin = requireAdmin;
 module.exports.requireAdminOrDeliveryManager = requireAdminOrDeliveryManager;
 module.exports.requireAdminOrTeamLead = requireAdminOrTeamLead;
+module.exports.requireAdminOrTriage = requireAdminOrTriage;

@@ -21,7 +21,10 @@ router.get('/', auth, async (req, res) => {
       db.query("SELECT name FROM cr_types WHERE is_active = true ORDER BY name"),
       db.query("SELECT name FROM releases ORDER BY name"),
       db.query("SELECT name FROM user_types WHERE is_active = true ORDER BY name"),
-      db.query("SELECT username FROM users WHERE user_type = 'Developer' ORDER BY username"),
+      // Team Lead and Delivery Manager also take on development work themselves
+      // (estimate/schedule/log/complete their own tickets), so they're part of
+      // the assignable "developer" roster too, alongside actual Developers.
+      db.query("SELECT username FROM users WHERE user_type IN ('Developer', 'Team Lead', 'Delivery Manager') ORDER BY username"),
       db.query("SELECT code, name FROM ticket_types WHERE is_active = true ORDER BY name"),
       db.query(`SELECT id, name, status, release_type, planned_dev_freeze_date,
                        planned_merge_review_start_date, planned_test_release_date, planned_final_release_date,

@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const db = require('../db');
 const auth = require('../middleware/auth');
-const { requireAdminOrDeliveryManager, requireAdminOrTeamLead } = auth;
+const { requireAdminOrDeliveryManager, requireAdminOrTriage } = auth;
 
 // GET /api/tickets
 router.get('/', auth, async (req, res) => {
@@ -232,7 +232,7 @@ router.put('/:ticketNo', auth, async (req, res) => {
 // Team Lead/Admin tags an unreleased ticket to a release. Allowed whenever the
 // ticket currently has no release (first tag from Unassigned, or retagging a
 // ticket force-excluded from a previous release).
-router.put('/:ticketNo/release', auth, requireAdminOrTeamLead, async (req, res) => {
+router.put('/:ticketNo/release', auth, requireAdminOrTriage, async (req, res) => {
   const { ticketNo } = req.params;
   const { releaseId } = req.body;
   if (!releaseId) return res.status(400).json({ success: false, error: 'releaseId is required.' });
@@ -273,7 +273,7 @@ router.put('/:ticketNo/release', auth, requireAdminOrTeamLead, async (req, res) 
 
 // POST /api/tickets/:ticketNo/decline
 // Team Lead/Admin declines a ticket before it's tagged to any release.
-router.post('/:ticketNo/decline', auth, requireAdminOrTeamLead, async (req, res) => {
+router.post('/:ticketNo/decline', auth, requireAdminOrTriage, async (req, res) => {
   const { ticketNo } = req.params;
   const { reason } = req.body;
   if (!reason || !String(reason).trim()) {
@@ -301,7 +301,7 @@ router.post('/:ticketNo/decline', auth, requireAdminOrTeamLead, async (req, res)
 
 // PUT /api/tickets/:ticketNo/developer
 // Team Lead/Admin assigns a developer to a Version Tagged ticket.
-router.put('/:ticketNo/developer', auth, requireAdminOrTeamLead, async (req, res) => {
+router.put('/:ticketNo/developer', auth, requireAdminOrTriage, async (req, res) => {
   const { ticketNo } = req.params;
   const { developer } = req.body;
   if (!developer) return res.status(400).json({ success: false, error: 'developer is required.' });
@@ -328,8 +328,11 @@ router.put('/:ticketNo/developer', auth, requireAdminOrTeamLead, async (req, res
   }
 });
 
+// Team Lead and Delivery Manager also take on development work themselves,
+// so ownership is decided by username match, not by holding the "Developer"
+// role - whoever the ticket is actually assigned to (or an Admin) can act on it.
 function isOwnTicketOrAdmin(req, ticket, developerUsername) {
-  return req.user.userType === 'Admin' || (req.user.userType === 'Developer' && req.user.username === developerUsername);
+  return req.user.userType === 'Admin' || req.user.username === developerUsername;
 }
 
 // PUT /api/tickets/:ticketNo/estimate
