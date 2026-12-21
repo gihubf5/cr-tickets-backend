@@ -228,6 +228,31 @@ router.put('/:ticketNo', auth, async (req, res) => {
   }
 });
 
+// PUT /api/tickets/:ticketNo/description
+// Correcting/clarifying the original ask is a triage action, not something the
+// reporter or developer should be able to silently rewrite mid-pipeline.
+router.put('/:ticketNo/description', auth, requireAdminOrTriage, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { description } = req.body;
+  if (!description || !description.trim()) {
+    return res.status(400).json({ success: false, error: 'Description is required.' });
+  }
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+
+    const { rows } = await db.query(
+      `UPDATE tickets SET description = $1, updated_at = NOW() WHERE ticket_no = $2 RETURNING *`,
+      [description.trim(), ticketNo]
+    );
+    await logActivity(ticket.id, ticket.status, ticket.status, 'Description edited', req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Edit description ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to update description' });
+  }
+});
+
 // PUT /api/tickets/:ticketNo/release
 // Team Lead/Admin tags an unreleased ticket to a release. Allowed whenever the
 // ticket currently has no release (first tag from Unassigned, or retagging a
