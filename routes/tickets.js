@@ -250,8 +250,12 @@ router.put('/:ticketNo/release', auth, requireAdminOrTeamLead, async (req, res) 
     if (!['Planning', 'Active'].includes(release.status)) {
       return res.status(400).json({ success: false, error: 'This release is not open for ticket assignment.' });
     }
-    if (release.planned_dev_freeze_date && new Date() > new Date(release.planned_dev_freeze_date)) {
-      return res.status(400).json({ success: false, error: `This release's development freeze date (${String(release.planned_dev_freeze_date).split('T')[0]}) has passed.` });
+    if (release.planned_dev_freeze_date) {
+      const todayStr = new Date().toISOString().split('T')[0];
+      const freezeStr = String(release.planned_dev_freeze_date).split('T')[0];
+      if (todayStr > freezeStr) {
+        return res.status(400).json({ success: false, error: `This release's development freeze date (${freezeStr}) has passed.` });
+      }
     }
 
     const newStatus = ticket.status === 'Unassigned' ? 'Version Tagged' : ticket.status;
