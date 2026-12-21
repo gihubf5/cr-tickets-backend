@@ -23,7 +23,38 @@ const storage = multer.diskStorage({
   }
 });
 
-const upload = multer({ storage: storage });
+// Only TXT / PDF / DOC(X) / XLS(X) / image attachments are accepted.
+const ALLOWED_EXTENSIONS = new Set([
+  '.txt', '.pdf', '.doc', '.docx', '.xls', '.xlsx',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp',
+]);
+const MAX_FILE_SIZE = 15 * 1024 * 1024; // 15 MB
+
+const upload = multer({
+  storage,
+  limits: { fileSize: MAX_FILE_SIZE },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.has(ext)) {
+      return cb(new Error('Only TXT, PDF, DOC/DOCX, XLS/XLSX and image files are allowed.'));
+    }
+    cb(null, true);
+  },
+});
+
+// Wraps multer so a rejected file type or oversized upload returns a JSON
+// error instead of falling through to Express's default HTML error page.
+function uploadSingleFile(req, res, next) {
+  upload.single('file')(req, res, (err) => {
+    if (err) {
+      const message = err.code === 'LIMIT_FILE_SIZE'
+        ? 'File is too large (max 15 MB).'
+        : err.message || 'File upload failed.';
+      return res.status(400).json({ success: false, error: message });
+    }
+    next();
+  });
+}
 
 // GET /api/files/:ticketNo
 router.get('/', auth, async (req, res) => {
@@ -69,7 +100,7 @@ router.get('/:ticketNo', auth, async (req, res) => {
 
 // POST /api/files/upload
 // Note: The frontend must send 'multipart/form-data'
-router.post('/upload', auth, upload.single('file'), async (req, res) => {
+router.post('/upload', auth, uploadSingleFile, async (req, res) => {
   const { ticketNo, description } = req.body;
   const uploaderId = req.user.id;
   const file = req.file;
