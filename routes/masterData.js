@@ -19,7 +19,7 @@ router.get('/', auth, async (req, res) => {
     ] = await Promise.all([
       db.query("SELECT name FROM clients WHERE is_active = true ORDER BY name"),
       db.query("SELECT name FROM cr_types WHERE is_active = true ORDER BY name"),
-      db.query("SELECT name FROM releases ORDER BY name"),
+      db.query("SELECT name FROM releases WHERE archived_at IS NULL ORDER BY name"),
       db.query("SELECT name FROM user_types WHERE is_active = true ORDER BY name"),
       // Team Lead and Delivery Manager also take on development work themselves
       // (estimate/schedule/log/complete their own tickets), so they're part of
@@ -29,7 +29,7 @@ router.get('/', auth, async (req, res) => {
       db.query(`SELECT id, name, status, release_type, planned_dev_freeze_date,
                        planned_merge_review_start_date, planned_test_release_date, planned_final_release_date,
                        actual_test_release_date, actual_release_date
-                FROM releases ORDER BY planned_final_release_date NULLS LAST, name`),
+                FROM releases WHERE archived_at IS NULL ORDER BY planned_final_release_date NULLS LAST, name`),
       db.query("SELECT username FROM users WHERE user_type = 'Support Staff' ORDER BY username"),
     ]);
 

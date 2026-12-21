@@ -34,6 +34,7 @@ router.get('/', auth, async (req, res) => {
         COUNT(t.id) FILTER (WHERE t.status NOT IN ('Testing Completed', 'Released')) AS open_tickets
       FROM releases r
       LEFT JOIN tickets t ON t.release_id = r.id
+      WHERE r.archived_at IS NULL
       GROUP BY r.id
       ORDER BY r.planned_final_release_date NULLS LAST, r.created_at DESC
     `);

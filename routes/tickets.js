@@ -28,7 +28,7 @@ router.get('/', auth, async (req, res) => {
       LEFT JOIN releases r ON t.release_id = r.id
     `;
 
-    const conditions = [];
+    const conditions = ['t.archived_at IS NULL'];
     const values = [];
     let paramIndex = 1;
 
@@ -60,6 +60,43 @@ router.get('/', auth, async (req, res) => {
   } catch (error) {
     console.error('Get tickets error:', error);
     res.status(500).json({ success: false, error: 'Failed to load tickets' });
+  }
+});
+
+// GET /api/tickets/archived
+// Lookup for tickets soft-archived in the database cleanup - never part of the
+// live working set, so it's fetched on demand here rather than folded into the
+// main list. Registered ahead of GET /:id so Express doesn't swallow "archived"
+// as an :id param.
+router.get('/archived', auth, requireAdminOrTriage, async (req, res) => {
+  const { q } = req.query;
+  try {
+    let queryText = `
+      SELECT
+        t.id, t.ticket_no AS "TicketNo", t.created_at AS "DateTime",
+        creator.username AS "User",
+        t.client AS "Client", t.description AS "Description", t.status AS "Status",
+        t.cr_type AS "CRType", t.ticket_type AS "TicketType", t.radar_task_id AS "RadarTaskId",
+        r.name AS "VersionReleaseNo", t.release_id AS "ReleaseId",
+        developer.username AS "Developer", t.archived_at AS "ArchivedAt"
+      FROM tickets t
+      LEFT JOIN users creator ON t.user_id = creator.id
+      LEFT JOIN users developer ON t.developer_id = developer.id
+      LEFT JOIN releases r ON t.release_id = r.id
+      WHERE t.archived_at IS NOT NULL
+    `;
+    const values = [];
+    if (q && q.trim()) {
+      values.push(`%${q.trim()}%`);
+      queryText += ` AND (t.ticket_no ILIKE $1 OR t.description ILIKE $1 OR t.client ILIKE $1 OR r.name ILIKE $1)`;
+    }
+    queryText += ' ORDER BY t.archived_at DESC';
+
+    const { rows } = await db.query(queryText, values);
+    res.json({ success: true, tickets: rows });
+  } catch (error) {
+    console.error('Get archived tickets error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load archived tickets' });
   }
 });
 
