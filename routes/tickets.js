@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const db = require('../db');
 const auth = require('../middleware/auth');
-const { requireAdminOrDeliveryManager, requireAdminOrTriage } = auth;
+const { requireAdmin, requireAdminOrDeliveryManager, requireAdminOrTriage } = auth;
 
 // GET /api/tickets
 router.get('/', auth, async (req, res) => {
@@ -68,7 +68,7 @@ router.get('/', auth, async (req, res) => {
 // live working set, so it's fetched on demand here rather than folded into the
 // main list. Registered ahead of GET /:id so Express doesn't swallow "archived"
 // as an :id param.
-router.get('/archived', auth, requireAdminOrTriage, async (req, res) => {
+router.get('/archived', auth, requireAdmin, async (req, res) => {
   const { q } = req.query;
   try {
     let queryText = `

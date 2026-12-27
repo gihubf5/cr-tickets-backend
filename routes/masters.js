@@ -37,8 +37,16 @@ router.get('/:type', auth, async (req, res) => {
   }
 });
 
+// Everyone creates tickets, and the client textbox there lets you add a
+// brand-new client on the fly - that one type is open to any authenticated
+// user. Every other master type (and editing/deleting clients) stays admin-only.
+function requireAdminUnlessNewClient(req, res, next) {
+  if (req.params.type === 'clients') return next();
+  return requireAdmin(req, res, next);
+}
+
 // POST /api/masters/:type
-router.post('/:type', auth, requireAdmin, async (req, res) => {
+router.post('/:type', auth, requireAdminUnlessNewClient, async (req, res) => {
   const table = resolveTable(req, res);
   if (!table) return;
 
