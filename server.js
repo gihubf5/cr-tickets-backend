@@ -25,6 +25,7 @@ const fileRoutes = require('./routes/files');
 const notificationRoutes = require('./routes/notifications');
 const settingsRoutes = require('./routes/settings');
 const releaseRoutes = require('./routes/releases');
+const aiRoutes = require('./routes/ai');
 
 // --- Use Routes ---
 app.use('/api/auth', authRoutes);
@@ -37,10 +38,21 @@ app.use('/api/files', fileRoutes);
 app.use('/api/notifications', notificationRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/releases', releaseRoutes);
+app.use('/api/ai', aiRoutes);
 
 // A simple test route
 app.get('/api/test', (req, res) => {
   res.json({ success: true, message: 'API is working' });
+});
+
+const frontendDist = path.join(__dirname, '..', 'dist');
+app.use('/sw.js', (req, res, next) => {
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  next();
+});
+app.use(express.static(frontendDist));
+app.get(/.*/, (req, res) => {
+  res.sendFile(path.join(frontendDist, 'index.html'));
 });
 
 const PORT = process.env.PORT || 5000;
