@@ -1,5 +1,11 @@
-const { Pool } = require('pg');
+const { Pool, types } = require('pg');
 require('dotenv').config();
+
+// Return DATE columns as plain 'YYYY-MM-DD' strings. pg's default turns them into
+// JS Date objects at server-local midnight, which breaks string comparisons
+// (String(date) is "Thu Jan 07 2027 ...", not ISO) and shifts dates by the
+// server's timezone offset when serialized to JSON.
+types.setTypeParser(1082, value => value);
 
 const pool = new Pool({
   user: process.env.PG_USER,
