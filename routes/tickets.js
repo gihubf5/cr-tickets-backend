@@ -100,6 +100,46 @@ router.get('/archived', auth, requireAdmin, async (req, res) => {
   }
 });
 
+// GET /api/tickets/reassignments
+// Reassignment Report: every developer / release / tester change with its remark.
+// Optional filters: type (Developer|Release|Tester), from / to (YYYY-MM-DD), q (text).
+router.get('/reassignments', auth, requireAdminOrTriage, async (req, res) => {
+  const { type, from, to, q } = req.query;
+  try {
+    const values = [];
+    const where = [];
+    if (['Developer', 'Release', 'Tester'].includes(type)) {
+      values.push(type);
+      where.push(`ra.change_type = $${values.length}`);
+    }
+    if (from) { values.push(from); where.push(`ra.changed_at >= $${values.length}::date`); }
+    if (to) { values.push(to); where.push(`ra.changed_at < ($${values.length}::date + 1)`); }
+    if (q && q.trim()) {
+      values.push(`%${q.trim()}%`);
+      const p = `$${values.length}`;
+      where.push(`(t.ticket_no ILIKE ${p} OR t.client ILIKE ${p} OR ra.remark ILIKE ${p}
+        OR ra.from_value ILIKE ${p} OR ra.to_value ILIKE ${p} OR u.username ILIKE ${p})`);
+    }
+    const { rows } = await db.query(
+      `SELECT ra.id, ra.change_type AS "ChangeType", ra.from_value AS "FromValue", ra.to_value AS "ToValue",
+              ra.remark AS "Remark", ra.changed_at AS "ChangedAt", u.username AS "ChangedBy",
+              ra.changed_by_role AS "ChangedByRole", t.ticket_no AS "TicketNo", t.client AS "Client",
+              t.status AS "CurrentStatus", r.name AS "CurrentRelease"
+       FROM ticket_reassignments ra
+       JOIN tickets t ON t.id = ra.ticket_id
+       LEFT JOIN users u ON u.id = ra.changed_by
+       LEFT JOIN releases r ON r.id = t.release_id
+       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY ra.changed_at DESC`,
+      values
+    );
+    res.json({ success: true, reassignments: rows });
+  } catch (error) {
+    console.error('Get reassignments error:', error);
+    res.status(500).json({ success: false, error: 'Failed to load reassignment report' });
+  }
+});
+
 // GET /api/tickets/:id
 router.get('/:id', auth, async (req, res) => {
   try {
@@ -172,6 +212,20 @@ async function logActivity(ticketId, fromStatus, toStatus, note, req) {
     `INSERT INTO ticket_activity_log (ticket_id, from_status, to_status, note, actor_id, actor_role)
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [ticketId, fromStatus, toStatus, note || null, req.user.id, req.user.userType]
+  );
+}
+
+// Reassignments (developer / release / tester) must carry a reason.
+function readRemark(req) {
+  const remark = typeof req.body.remark === 'string' ? req.body.remark.trim() : '';
+  return remark || null;
+}
+
+async function recordReassignment(ticketId, changeType, fromValue, toValue, remark, req) {
+  await db.query(
+    `INSERT INTO ticket_reassignments (ticket_id, change_type, from_value, to_value, remark, changed_by, changed_by_role)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [ticketId, changeType, fromValue, toValue, remark, req.user.id, req.user.userType]
   );
 }
 
@@ -400,7 +454,9 @@ const DEV_STAGE_STATUSES = ['Version Tagged', ...REASSIGNABLE_DEV_STATUSES];
 router.put('/:ticketNo/reassign-developer', auth, requireAdminOrTriage, async (req, res) => {
   const { ticketNo } = req.params;
   const { developer } = req.body;
+  const remark = readRemark(req);
   if (!developer) return res.status(400).json({ success: false, error: 'developer is required.' });
+  if (!remark) return res.status(400).json({ success: false, error: 'A remark explaining the reassignment is required.' });
 
   try {
     const ticket = await loadTicketByNo(ticketNo);
@@ -434,7 +490,8 @@ router.put('/:ticketNo/reassign-developer', auth, requireAdminOrTriage, async (r
     );
     const note = `Developer reassigned from ${oldDevName} to ${developer}`
       + (removed.rowCount ? ` (${removed.rowCount} upcoming schedule entr${removed.rowCount === 1 ? 'y' : 'ies'} removed)` : '');
-    await logActivity(ticket.id, ticket.status, newStatus, note, req);
+    await logActivity(ticket.id, ticket.status, newStatus, `${note} | Remark: ${remark}`, req);
+    await recordReassignment(ticket.id, 'Developer', oldDevName, developer, remark, req);
     res.json({ success: true, ticket: rows[0] });
   } catch (error) {
     console.error(`Reassign developer ${ticketNo} error:`, error);
@@ -448,7 +505,9 @@ router.put('/:ticketNo/reassign-developer', auth, requireAdminOrTriage, async (r
 router.put('/:ticketNo/move-release', auth, requireAdminOrTriage, async (req, res) => {
   const { ticketNo } = req.params;
   const { releaseId } = req.body;
+  const remark = readRemark(req);
   if (!releaseId) return res.status(400).json({ success: false, error: 'releaseId is required.' });
+  if (!remark) return res.status(400).json({ success: false, error: 'A remark explaining the move is required.' });
 
   try {
     const ticket = await loadTicketByNo(ticketNo);
@@ -490,7 +549,8 @@ router.put('/:ticketNo/move-release', auth, requireAdminOrTriage, async (req, re
       `UPDATE tickets SET release_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
       [target.id, ticket.id]
     );
-    await logActivity(ticket.id, ticket.status, ticket.status, `Moved from release ${current?.name || '?'} to ${target.name}`, req);
+    await logActivity(ticket.id, ticket.status, ticket.status, `Moved from release ${current?.name || '?'} to ${target.name} | Remark: ${remark}`, req);
+    await recordReassignment(ticket.id, 'Release', current?.name || null, target.name, remark, req);
     res.json({ success: true, ticket: rows[0] });
   } catch (error) {
     console.error(`Move release ${ticketNo} error:`, error);
@@ -696,7 +756,9 @@ router.put('/:ticketNo/tester', auth, requireAdminOrDeliveryManager, async (req,
 router.put('/:ticketNo/reassign-tester', auth, requireAdminOrDeliveryManager, async (req, res) => {
   const { ticketNo } = req.params;
   const { tester } = req.body;
+  const remark = readRemark(req);
   if (!tester) return res.status(400).json({ success: false, error: 'tester is required.' });
+  if (!remark) return res.status(400).json({ success: false, error: 'A remark explaining the reassignment is required.' });
 
   try {
     const ticket = await loadTicketByNo(ticketNo);
@@ -716,7 +778,8 @@ router.put('/:ticketNo/reassign-tester', auth, requireAdminOrDeliveryManager, as
       `UPDATE tickets SET tester_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
       [testerResult.rows[0].id, ticket.id]
     );
-    await logActivity(ticket.id, ticket.status, ticket.status, `Tester reassigned from ${oldTester?.username || 'nobody'} to ${tester}`, req);
+    await logActivity(ticket.id, ticket.status, ticket.status, `Tester reassigned from ${oldTester?.username || 'nobody'} to ${tester} | Remark: ${remark}`, req);
+    await recordReassignment(ticket.id, 'Tester', oldTester?.username || null, tester, remark, req);
     res.json({ success: true, ticket: rows[0] });
   } catch (error) {
     console.error(`Reassign tester ${ticketNo} error:`, error);
