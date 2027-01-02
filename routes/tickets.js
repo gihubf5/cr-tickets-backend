@@ -390,6 +390,114 @@ router.put('/:ticketNo/developer', auth, requireAdminOrTriage, async (req, res) 
   }
 });
 
+const REASSIGNABLE_DEV_STATUSES = ['Not Estimated', 'Estimated', 'Scheduled', 'Under Development', 'Hold', 'Development Testing In Progress'];
+const DEV_STAGE_STATUSES = ['Version Tagged', ...REASSIGNABLE_DEV_STATUSES];
+
+// PUT /api/tickets/:ticketNo/reassign-developer
+// Hands an in-development ticket to another developer. Past work logs stay with
+// the original developer; their current/future schedule blocks are removed so
+// the new developer plans it on their own calendar.
+router.put('/:ticketNo/reassign-developer', auth, requireAdminOrTriage, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { developer } = req.body;
+  if (!developer) return res.status(400).json({ success: false, error: 'developer is required.' });
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (!REASSIGNABLE_DEV_STATUSES.includes(ticket.status)) {
+      return res.status(400).json({ success: false, error: `A ticket in "${ticket.status}" can't be reassigned to another developer.` });
+    }
+
+    const devResult = await db.query('SELECT id FROM users WHERE username = $1', [developer]);
+    if (devResult.rows.length === 0) return res.status(400).json({ success: false, error: 'Developer not found.' });
+    const newDevId = devResult.rows[0].id;
+    if (newDevId === ticket.developer_id) {
+      return res.status(400).json({ success: false, error: 'The ticket is already assigned to this developer.' });
+    }
+
+    const oldDev = await db.query('SELECT username FROM users WHERE id = $1', [ticket.developer_id]);
+    const oldDevName = oldDev.rows[0]?.username || 'nobody';
+
+    const removed = await db.query(
+      `DELETE FROM developer_logs
+       WHERE ticket_id = $1 AND developer_id = $2 AND is_leave IS NOT TRUE
+         AND actual_hours IS NULL AND scheduled_start_date IS NOT NULL
+         AND COALESCE(scheduled_end_date, scheduled_start_date) >= CURRENT_DATE`,
+      [ticket.id, ticket.developer_id]
+    );
+
+    const newStatus = ticket.status === 'Scheduled' ? 'Estimated' : ticket.status;
+    const { rows } = await db.query(
+      `UPDATE tickets SET developer_id = $1, status = $2, updated_at = NOW() WHERE id = $3 RETURNING *`,
+      [newDevId, newStatus, ticket.id]
+    );
+    const note = `Developer reassigned from ${oldDevName} to ${developer}`
+      + (removed.rowCount ? ` (${removed.rowCount} upcoming schedule entr${removed.rowCount === 1 ? 'y' : 'ies'} removed)` : '');
+    await logActivity(ticket.id, ticket.status, newStatus, note, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Reassign developer ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to reassign developer' });
+  }
+});
+
+// PUT /api/tickets/:ticketNo/move-release
+// Moves an already-tagged ticket to a different open release. Status is kept.
+// Tickets still in development must respect the target release's freeze date.
+router.put('/:ticketNo/move-release', auth, requireAdminOrTriage, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { releaseId } = req.body;
+  if (!releaseId) return res.status(400).json({ success: false, error: 'releaseId is required.' });
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (!ticket.release_id) {
+      return res.status(400).json({ success: false, error: 'This ticket is not tagged to a release yet - use Tag to Release.' });
+    }
+    if (['Released', 'Declined'].includes(ticket.status)) {
+      return res.status(400).json({ success: false, error: `A ${ticket.status} ticket can't be moved to another release.` });
+    }
+    if (Number(releaseId) === ticket.release_id) {
+      return res.status(400).json({ success: false, error: 'The ticket is already in this release.' });
+    }
+
+    const target = (await db.query('SELECT * FROM releases WHERE id = $1 AND archived_at IS NULL', [releaseId])).rows[0];
+    if (!target) return res.status(400).json({ success: false, error: 'Release not found.' });
+    if (!['Planning', 'Active'].includes(target.status)) {
+      return res.status(400).json({ success: false, error: 'That release is not open for ticket assignment.' });
+    }
+
+    if (DEV_STAGE_STATUSES.includes(ticket.status) && target.planned_dev_freeze_date) {
+      const todayStr = new Date().toISOString().split('T')[0];
+      if (todayStr > target.planned_dev_freeze_date) {
+        return res.status(400).json({ success: false, error: `Release ${target.name}'s development freeze date (${target.planned_dev_freeze_date}) has passed.` });
+      }
+      const lateSchedule = await db.query(
+        `SELECT MAX(COALESCE(scheduled_end_date, scheduled_start_date)) AS last_day FROM developer_logs
+         WHERE ticket_id = $1 AND is_leave IS NOT TRUE AND actual_hours IS NULL AND scheduled_start_date IS NOT NULL`,
+        [ticket.id]
+      );
+      const lastDay = lateSchedule.rows[0]?.last_day;
+      if (lastDay && lastDay > target.planned_dev_freeze_date) {
+        return res.status(400).json({ success: false, error: `This ticket is scheduled until ${lastDay}, after release ${target.name}'s freeze date (${target.planned_dev_freeze_date}). Reschedule it first.` });
+      }
+    }
+
+    const current = (await db.query('SELECT name FROM releases WHERE id = $1', [ticket.release_id])).rows[0];
+    const { rows } = await db.query(
+      `UPDATE tickets SET release_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [target.id, ticket.id]
+    );
+    await logActivity(ticket.id, ticket.status, ticket.status, `Moved from release ${current?.name || '?'} to ${target.name}`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Move release ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to move ticket to another release' });
+  }
+});
+
 // Team Lead and Delivery Manager also take on development work themselves,
 // so ownership is decided by username match, not by holding the "Developer"
 // role - whoever the ticket is actually assigned to (or an Admin) can act on it.
@@ -580,6 +688,39 @@ router.put('/:ticketNo/tester', auth, requireAdminOrDeliveryManager, async (req,
   } catch (error) {
     console.error(`Assign tester ${ticketNo} error:`, error);
     res.status(500).json({ success: false, error: 'Failed to assign tester' });
+  }
+});
+
+// PUT /api/tickets/:ticketNo/reassign-tester
+// Hands an Under Testing ticket to a different tester within the same testing round.
+router.put('/:ticketNo/reassign-tester', auth, requireAdminOrDeliveryManager, async (req, res) => {
+  const { ticketNo } = req.params;
+  const { tester } = req.body;
+  if (!tester) return res.status(400).json({ success: false, error: 'tester is required.' });
+
+  try {
+    const ticket = await loadTicketByNo(ticketNo);
+    if (!ticket) return res.status(404).json({ success: false, error: 'Ticket not found' });
+    if (ticket.status !== 'Under Testing') {
+      return res.status(400).json({ success: false, error: 'Only an Under Testing ticket can be reassigned to another tester.' });
+    }
+
+    const testerResult = await db.query('SELECT id FROM users WHERE username = $1', [tester]);
+    if (testerResult.rows.length === 0) return res.status(400).json({ success: false, error: 'Tester not found.' });
+    if (testerResult.rows[0].id === ticket.tester_id) {
+      return res.status(400).json({ success: false, error: 'The ticket is already assigned to this tester.' });
+    }
+
+    const oldTester = (await db.query('SELECT username FROM users WHERE id = $1', [ticket.tester_id])).rows[0];
+    const { rows } = await db.query(
+      `UPDATE tickets SET tester_id = $1, updated_at = NOW() WHERE id = $2 RETURNING *`,
+      [testerResult.rows[0].id, ticket.id]
+    );
+    await logActivity(ticket.id, ticket.status, ticket.status, `Tester reassigned from ${oldTester?.username || 'nobody'} to ${tester}`, req);
+    res.json({ success: true, ticket: rows[0] });
+  } catch (error) {
+    console.error(`Reassign tester ${ticketNo} error:`, error);
+    res.status(500).json({ success: false, error: 'Failed to reassign tester' });
   }
 });
 
